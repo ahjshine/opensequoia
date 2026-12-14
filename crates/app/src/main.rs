@@ -5,7 +5,9 @@ mod browser;
 #[cfg(windows)]
 mod chrome;
 mod controller;
+mod frames;
 mod input;
+mod session_smoke;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -49,6 +51,12 @@ fn run() -> Result<(), String> {
             println!(
                 "--process-smoke verifies a local child renderer, protocol rejection and restart."
             );
+            println!(
+                "--measure-tabs local.html measures 32 tabs of layout storage and checks recovery."
+            );
+            println!(
+                "--session-smoke verifies child-rendered navigation, reflow and closed-tab restore."
+            );
             println!("--app-smoke verifies native controls, local navigation and child rendering.");
             println!(
                 "--sandbox-smoke runs opt-in AppContainer renderer/denial probes with synthetic local data."
@@ -63,6 +71,12 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Mode::RendererWorker => return worker::renderer_worker(),
+        Mode::MeasureTabs => {
+            return session_smoke::measure(
+                options.path.ok_or("provide a trusted local HTML fixture")?,
+            );
+        }
+        Mode::SessionSmoke => return session_smoke::run(),
         Mode::ProcessSmoke => return worker::process_smoke(),
         Mode::SandboxSmoke => {
             #[cfg(windows)]
@@ -106,13 +120,19 @@ fn run() -> Result<(), String> {
         let display = document
             .layout(960)
             .map_err(|error| format!("layout failed: {error}"))?;
+        let text_runs = display
+            .items
+            .iter()
+            .filter(|item| matches!(item, opensequoia_engine::DisplayItem::Text(_)))
+            .count();
         println!("OpenSequoia local HTML inspection");
         println!(
-            "nodes={} viewport_width={} content_height={} text_runs={}",
+            "nodes={} viewport_width={} content_height={} text_runs={} fills={}",
             document.node_count(),
             display.width,
             display.height,
-            display.items.len()
+            text_runs,
+            display.items.len() - text_runs
         );
         let mut parse_errors = 0;
         let mut unsupported_elements = 0;

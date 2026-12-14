@@ -721,9 +721,12 @@ mod tests {
 
     #[test]
     fn job_active_process_limit_rejects_descendant_creation() {
-        let script = "$ErrorActionPreference='Stop'; try { $s=New-Object Diagnostics.ProcessStartInfo; $s.FileName=$PSHOME+'\\powershell.exe'; $s.Arguments='-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'; $s.UseShellExecute=$false; $p=[Diagnostics.Process]::Start($s); $p.Kill(); if(-not $p.WaitForExit(2000)) { 'CLEANUP_FAILED'; exit 1 }; 'STARTED_AND_REAPED'; exit 0 } catch { $e=$_.Exception; while($e.InnerException) { $e=$e.InnerException }; if($e -is [ComponentModel.Win32Exception]) { 'DENIED:'+ $e.NativeErrorCode; exit 0 }; 'UNEXPECTED_ERROR'; exit 1 }";
+        // Exercise CreateProcess with the same bounded Rust probe as the
+        // AppContainer controls. No shell startup or exception translation.
+        let mut command = Command::new(helper());
+        command.arg("descendant");
         for (active_limit, expected) in [(2, "STARTED_AND_REAPED"), (1, "DENIED:1816")] {
-            let mut child = spawn_with_policy(&powershell(script), &[], active_limit).unwrap();
+            let mut child = spawn_with_policy(&command, &[], active_limit).unwrap();
             let output = bounded_output(&mut child);
             let deadline = Instant::now() + Duration::from_secs(5);
             while child.try_wait().unwrap().is_none() && Instant::now() < deadline {

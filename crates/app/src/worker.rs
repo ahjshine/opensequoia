@@ -16,6 +16,8 @@ use opensequoia_ipc::{ErrorCode, Message, encode, read_message, write_message};
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+const CANCELLED: &str = "renderer request cancelled";
 
 #[cfg(windows)]
 type Child = crate::windows_process::ContainedChild;
@@ -46,7 +48,7 @@ pub fn renderer_worker() -> Result<(), String> {
 }
 
 /// Parse/layout only in the bounded child renderer. No in-process fallback.
-pub fn render(html: &str, width: u32) -> Result<DisplayList, String> {
+pub fn render(html: &str, width: u32, cancelled: &dyn Fn() -> bool) -> Result<DisplayList, String> {
     if html.len() > opensequoia_engine::MAX_INPUT_BYTES {
         return Err("renderer input exceeds the 256 KiB limit".to_owned());
     }
@@ -55,7 +57,12 @@ pub fn render(html: &str, width: u32) -> Result<DisplayList, String> {
         width,
     })
     .map_err(|error| format!("renderer request rejected: {error}"))?;
-    let result = exchange(child_command()?, frame, EXCHANGE_TIMEOUT)?;
+    // A synchronous file read may have completed after its tab was closed.
+    if cancelled() {
+        return Err(CANCELLED.to_owned());
+    }
+    let child = spawn_child(child_command()?)?;
+    let result = exchange_child(child, frame, EXCHANGE_TIMEOUT, cancelled)?;
     validate_reply(result.reply, result.status.success(), width)
 }
 
@@ -122,8 +129,15 @@ struct ManagedChild {
 }
 
 impl ManagedChild {
-    fn until_exit(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+    fn until_exit(
+        &mut self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ExitStatus, String> {
         loop {
+            if cancelled() {
+                return Err(CANCELLED.to_owned());
+            }
             if let Some(status) = self
                 .child
                 .try_wait()
@@ -151,7 +165,8 @@ impl ManagedChild {
             return Ok(status);
         }
         let kill = self.child.kill();
-        self.until_exit(Instant::now() + REAP_TIMEOUT)
+        // Once termination begins cancellation must never interrupt cleanup.
+        self.until_exit(Instant::now() + REAP_TIMEOUT, &|| false)
             .map_err(|error| match kill {
                 Ok(()) => format!("cannot establish child cleanup: {error}"),
                 Err(kill_error) => {
@@ -201,6 +216,10 @@ fn child_command() -> Result<Command, String> {
 }
 
 fn exchange(command: Command, frame: Vec<u8>, timeout: Duration) -> Result<Exchange, String> {
+    exchange_child(spawn_child(command)?, frame, timeout, &|| false)
+}
+
+fn spawn_child(command: Command) -> Result<Child, String> {
     #[cfg(windows)]
     let child = crate::windows_process::spawn(&command)
         .map_err(|error| format!("renderer child launch failed: {error}"))?;
@@ -215,10 +234,15 @@ fn exchange(command: Command, frame: Vec<u8>, timeout: Duration) -> Result<Excha
             .spawn()
             .map_err(|error| format!("renderer child launch failed: {error}"))?
     };
-    exchange_child(child, frame, timeout)
+    Ok(child)
 }
 
-fn exchange_child(child: Child, frame: Vec<u8>, timeout: Duration) -> Result<Exchange, String> {
+fn exchange_child(
+    child: Child,
+    frame: Vec<u8>,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Exchange, String> {
     let mut child = ManagedChild {
         child,
         reaped: false,
@@ -260,25 +284,49 @@ fn exchange_child(child: Child, frame: Vec<u8>, timeout: Duration) -> Result<Exc
         })
         .map_err(|error| format!("child I/O thread failed: {error}"))?;
     let deadline = Instant::now() + timeout;
-    let received = receiver.recv_timeout(timeout);
-    let status = match &received {
-        Ok(_) => match child.until_exit(deadline) {
-            Ok(status) => status,
-            Err(error) => {
-                child.terminate()?;
-                join_io(io_thread)?;
-                return Err(error);
-            }
-        },
-        Err(_) => {
-            child.terminate()?;
-            join_io(io_thread)?;
-            return Err("renderer exchange timed out or disconnected; child reaped".to_owned());
+    let completion = receive_reply(&receiver, deadline, cancelled).and_then(|reply| {
+        child
+            .until_exit(deadline, cancelled)
+            .map(|status| (reply, status))
+    });
+    let (reply, status) = match completion {
+        Ok(completed) => completed,
+        Err(error) => {
+            // Try both cleanups even if termination fails. Only advertise a reap
+            // once exit is observed and the pipe thread has finished.
+            let terminated = child.terminate();
+            let joined = join_io(io_thread);
+            terminated?;
+            joined?;
+            return Err(format!("{error}; child reaped"));
         }
     };
     join_io(io_thread)?;
-    let reply = received.map_err(|_| "renderer exchange unavailable")??;
-    Ok(Exchange { reply, status })
+    Ok(Exchange {
+        reply: reply?,
+        status,
+    })
+}
+
+/// Keep protocol failures separate from supervisor failures: an invalid reply
+/// still has a child whose exit must be checked. Poll against a single deadline
+/// so a cancelled request cannot strand the controller behind a blocked pipe.
+fn receive_reply(
+    receiver: &mpsc::Receiver<Result<Message, String>>,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Result<Message, String>, String> {
+    loop {
+        if cancelled() {
+            return Err(CANCELLED.to_owned());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining.min(CANCEL_POLL)) {
+            Ok(reply) => return Ok(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(_) => return Err("renderer exchange timed out or disconnected".to_owned()),
+        }
+    }
 }
 
 /// Bounded non-IPC output for the real denial helper. Exit, output, timeout and
@@ -317,7 +365,7 @@ fn output_child(child: Child, timeout: Duration) -> Result<OutputExchange, Strin
     let deadline = Instant::now() + timeout;
     let received = receiver.recv_timeout(timeout);
     let status = match &received {
-        Ok(_) => match child.until_exit(deadline) {
+        Ok(_) => match child.until_exit(deadline, &|| false) {
             Ok(status) => status,
             Err(error) => {
                 child.terminate()?;
@@ -445,7 +493,7 @@ fn sandbox_render_probe(
     let policy = child
         .verified_token()
         .ok_or("sandbox launch lacks measured token policy")?;
-    let rendered = exchange_child(child, frame, EXCHANGE_TIMEOUT)?;
+    let rendered = exchange_child(child, frame, EXCHANGE_TIMEOUT, &|| false)?;
     if !rendered.status.success() || rendered.reply != Message::Display(expected) {
         return Err("sandbox renderer did not return the actual expected display".to_owned());
     }
@@ -722,24 +770,90 @@ mod tests {
         assert!(elapsed < Duration::from_secs(3));
     }
 
+    #[cfg(any(windows, unix))]
+    fn sleeping_command() -> Command {
+        #[cfg(windows)]
+        let command = {
+            let root = std::env::var_os("SystemRoot").unwrap();
+            let executable = std::path::PathBuf::from(root)
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let mut command = Command::new(executable);
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("30");
+            command
+        };
+        command
+    }
+
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
+    fn supervisor_cancels_and_reaps_a_live_child_with_blocked_pipes() {
+        let mut child = spawn_child(sleeping_command()).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let started = Instant::now();
+        // Allow one polling interval while the child refuses to read its input.
+        let checked = std::cell::Cell::new(false);
+        let error = exchange_child(child, vec![0; 262_144], EXCHANGE_TIMEOUT, &|| {
+            checked.replace(true)
+        })
+        .err()
+        .expect("controlled sleeping child must be cancelled");
+        assert_eq!(error, "renderer request cancelled; child reaped");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn closed_while_reading_skips_child_launch() {
+        assert_eq!(
+            render("<p>obsolete</p>", 640, &|| true).unwrap_err(),
+            CANCELLED
+        );
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn cancelled_exit_wait_still_finishes_cleanup() {
+        let mut managed = ManagedChild {
+            child: spawn_child(sleeping_command()).unwrap(),
+            reaped: false,
+        };
+        let started = Instant::now();
+        let checked = std::cell::Cell::new(false);
+        assert_eq!(
+            managed
+                .until_exit(started + EXCHANGE_TIMEOUT, &|| checked.replace(true))
+                .unwrap_err(),
+            CANCELLED
+        );
+        assert!(!managed.reaped);
+        let status = managed.terminate().unwrap();
+        assert!(managed.reaped);
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[cfg(any(windows, unix))]
     fn supervisor_timeout_kills_and_reaps_actual_child() {
-        let root = std::env::var_os("SystemRoot").unwrap();
-        let executable =
-            std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-        let mut command = Command::new(executable);
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Start-Sleep -Seconds 30",
-        ]);
+        let command = sleeping_command();
         let started = Instant::now();
         let error = exchange(command, vec![0; 16], Duration::from_millis(150))
             .err()
             .expect("controlled sleeping child must time out");
-        assert!(error.contains("child reaped"), "{error}");
+        assert_eq!(
+            error,
+            "renderer exchange timed out or disconnected; child reaped"
+        );
         // 150ms exchange timeout plus at most one-second reap and one-second I/O
         // completion allowance; 3s catches waiting for the helper's full30s sleep.
         assert!(started.elapsed() < Duration::from_secs(3));

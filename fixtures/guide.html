@@ -1,18 +1,46 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>OpenSequoia Guide</title></head>
+<head>
+<meta charset="utf-8">
+<title>OpenSequoia Guide</title>
+<style>
+body { color: #203930; font-size: 16px; margin: 0; }
+div { padding: 16px 12px; }
+.cover { background: #11382f; color: #ffffff; padding: 24px 12px; }
+h1 { font-size: 32px; margin: 0 0 8px; }
+h2 { color: #164f40; font-size: 18px; margin: 0 0 8px; }
+p { margin: 6px 0; }
+.tint { background: #edf5ef; }
+strong { color: #145043; }
+</style>
+</head>
 <body>
+<div class="cover">
 <h1>Browse with OpenSequoia</h1>
-<p>This development app opens built-in pages and trusted local HTML files with its Rust engine.</p>
-<h2>Navigate</h2>
-<p>Press Ctrl+L to focus the address bar. Type about:welcome, about:guide, or a local HTML filename, then press Enter.</p>
-<p>Use Back and Forward, or Alt+Left and Alt+Right, to move through a tab's history. Reload with F5.</p>
-<h2>Tabs</h2>
-<p>Ctrl+T opens a tab. Ctrl+W closes the current tab. Ctrl+Tab and Ctrl+Shift+Tab select another tab.</p>
-<h2>Read</h2>
-<p>Scroll with the mouse wheel, arrow keys, Page Up and Page Down. Home and End move to the top and bottom.</p>
-<h2>Development limits</h2>
-<p>Remote browsing remains disabled. HTML text and headings render; CSS, JavaScript, media, full page accessibility and most modern browser APIs are still being implemented.</p>
-<p>Use trusted local fixtures. Process containment is an incremental security control; production sandboxing and origin permissions remain required work.</p>
+<p>Keyboard shortcuts and local file limits</p>
+</div>
+<div>
+<h2>Open and navigate</h2>
+<p><strong>Ctrl+L</strong> or <strong>Alt+D</strong> selects the address. Enter a local HTML path, about:welcome or about:guide.</p>
+<p><strong>Alt+Left</strong> goes back. <strong>Alt+Right</strong> goes forward.</p>
+<p><strong>F5</strong> or <strong>Ctrl+R</strong> reloads the document from disk.</p>
+</div>
+<div class="tint">
+<h2>Manage tabs</h2>
+<p><strong>Ctrl+T</strong> opens a tab. <strong>Ctrl+W</strong> or <strong>Ctrl+F4</strong> closes it.</p>
+<p><strong>Ctrl+Shift+T</strong> or <strong>Reopen</strong> restores the last closed document and its history. Up to eight are kept until you exit. Empty new tabs are skipped.</p>
+<p><strong>Ctrl+1</strong> through <strong>Ctrl+8</strong> select a tab by position. <strong>Ctrl+9</strong> selects the last tab.</p>
+<p><strong>Ctrl+Tab</strong> moves forward. Hold Shift to reverse direction.</p>
+<p><strong>Ctrl+Alt+M</strong> switches between tab order and recent use. Hold Ctrl while cycling through recent tabs.</p>
+</div>
+<div>
+<h2>Read a long page</h2>
+<p>Click the page to use the arrow keys, Page Up, Page Down, Home and End. Resize the window to wrap text.</p>
+<p>Inactive layouts may be discarded to save memory. Returning to a tab rebuilds its layout from the loaded text.</p>
+</div>
+<div class="tint">
+<h2>File limits</h2>
+<p>Open only trusted UTF-8 HTML files up to 256 KiB. Remote pages, scripts, external stylesheets and media are disabled. Some CSS and text shaping are unsupported.</p>
+</div>
 </body>
 </html>

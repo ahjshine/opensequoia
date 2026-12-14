@@ -54,7 +54,7 @@ impl RenderController {
     }
 
     fn start(
-        render: impl Fn(&str, u32) -> Result<DisplayList, String> + Send + 'static,
+        render: impl Fn(&str, u32, &dyn Fn() -> bool) -> Result<DisplayList, String> + Send + 'static,
     ) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
@@ -71,7 +71,7 @@ impl RenderController {
         })
     }
 
-    /// Only model-generated live-tab requests should be submitted. Replacing a
+    /// Submit each model-generated live generation only once. Replacing a
     /// pending request for the same tab keeps its queue position and memory bound.
     pub fn submit(&self, request: LoadRequest, width: u32) -> Result<(), String> {
         if !(64..=8192).contains(&width) || request.key.generation == 0 || request.key.tab.0 == 0 {
@@ -95,7 +95,7 @@ impl RenderController {
         if state
             .latest
             .get(&tab)
-            .is_some_and(|key| request.key.generation < key.generation)
+            .is_some_and(|key| request.key.generation <= key.generation)
         {
             return Err("Page request was replaced".to_owned());
         }
@@ -140,8 +140,8 @@ impl RenderController {
         std::mem::take(&mut state.results).into_values().collect()
     }
 
-    /// Remove all pending/cache/result authority for a closed tab. A running
-    /// bounded renderer may finish, but its reply cannot be published afterward.
+    /// Revoke pending work, cache and result authority. The active child supervisor
+    /// observes removal of its request on its next poll, without a UI-thread wait.
     pub fn cancel(&self, tab: TabId) {
         if let Ok(mut state) = self.shared.state.lock() {
             state.latest.remove(&tab);
@@ -169,9 +169,9 @@ impl Drop for RenderController {
         {
             let _ = thread.join();
         }
-        // An active bounded child call is not joined on the UI thread. It observes
-        // stopping after returning. Parent-death/process-tree cleanup is an OS Job
-        // responsibility, not a guarantee supplied by this scheduling primitive.
+        // The supervisor polls stopping during child I/O and exit waits. Avoid
+        // joining an active thread here: synchronous filesystem calls can stall.
+        // The Windows Job remains responsible for parent-death cleanup.
     }
 }
 
@@ -184,7 +184,10 @@ fn read_source(source: &PageSource) -> Result<Arc<str>, String> {
     Ok(Arc::from(html))
 }
 
-fn run(shared: &Shared, render: impl Fn(&str, u32) -> Result<DisplayList, String>) {
+fn run(
+    shared: &Shared,
+    render: impl Fn(&str, u32, &dyn Fn() -> bool) -> Result<DisplayList, String>,
+) {
     loop {
         let (job, cached) = {
             let Ok(mut state) = shared.state.lock() else {
@@ -219,12 +222,20 @@ fn run(shared: &Shared, render: impl Fn(&str, u32) -> Result<DisplayList, String
             };
             (job, cached)
         };
+        let key = job.request.key;
+        // Reuse the same authority as publication. Never keep the lock across a
+        // file read, child launch, pipe wait or cancellation cleanup.
+        let cancelled = || {
+            shared.state.lock().map_or(true, |state| {
+                state.stopping || state.latest.get(&key.tab) != Some(&key)
+            })
+        };
         let html = cached.map_or_else(|| read_source(&job.request.source), Ok);
         // All file reads, process creation, parsing, layout and waits happen here.
         let result = html
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|html| render(html, job.width));
+            .and_then(|html| render(html, job.width, &cancelled));
         let Ok(mut state) = shared.state.lock() else {
             return;
         };
@@ -287,10 +298,41 @@ mod tests {
     }
 
     #[test]
+    fn discarded_layout_reuses_loaded_bytes_but_reload_reads_edits() {
+        let root = std::env::temp_dir();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
+        let dir = root.join(format!("opensequoia-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("local.html");
+        std::fs::write(&file, "original").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let controller = RenderController::start(move |html, width, _| {
+            tx.send(html.to_owned()).unwrap();
+            Ok(empty_display(width))
+        })
+        .unwrap();
+        let (mut browser, first) = Browser::new(PageSource::Local(file.clone())).unwrap();
+        let load = |request, width| {
+            controller.submit(request, width).unwrap();
+            assert_eq!(await_result(&controller).result.unwrap().width, width);
+            rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+        assert_eq!(load(first, 960), "original");
+        std::fs::write(&file, "edited").unwrap();
+        let reflow = load(browser.rerender().unwrap(), 320);
+        let reload = load(browser.reload().unwrap(), 320);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(reflow, "original");
+        assert_eq!(reload, "edited");
+    }
+
+    #[test]
     fn pending_reflows_coalesce_and_running_stale_reply_is_not_published() {
         let (begun, start) = mpsc::channel();
         let (release, gate) = mpsc::channel();
-        let controller = RenderController::start(move |_, width| {
+        let controller = RenderController::start(move |_, width, _| {
             begun.send(width).unwrap();
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
             Ok(empty_display(width))
@@ -320,7 +362,7 @@ mod tests {
     fn closing_a_tab_discards_its_late_reply_and_frees_capacity() {
         let (begun, start) = mpsc::channel();
         let (release, gate) = mpsc::channel();
-        let controller = RenderController::start(move |_, width| {
+        let controller = RenderController::start(move |_, width, _| {
             begun.send(()).unwrap();
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
             Ok(empty_display(width))
@@ -345,8 +387,50 @@ mod tests {
     }
 
     #[test]
+    fn active_render_observes_only_its_own_cancellation() {
+        let (checked, observed) = mpsc::channel();
+        let (advance, gate) = mpsc::channel();
+        let wait = Duration::from_secs(3);
+        let controller = RenderController::start(move |_, width, cancelled| {
+            checked.send((width, cancelled())).unwrap();
+            loop {
+                gate.recv_timeout(wait).unwrap();
+                let stopped = cancelled();
+                checked.send((width, stopped)).unwrap();
+                if stopped {
+                    return Err("cancelled".to_owned());
+                }
+            }
+        })
+        .unwrap();
+        let (mut browser, first) = Browser::new(PageSource::Welcome).unwrap();
+        controller.submit(first.clone(), 640).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (640, false));
+        assert!(controller.submit(first.clone(), 700).is_err());
+        let other = browser.new_tab().unwrap();
+        controller.submit(other.clone(), 800).unwrap();
+        advance.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (640, false));
+        browser.select(first.key.tab).unwrap();
+        let replacement = browser.rerender().unwrap();
+        controller.submit(replacement, 960).unwrap();
+        advance.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (640, true));
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (800, false));
+        controller.cancel(other.key.tab);
+        advance.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (800, true));
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (960, false));
+        assert!(controller.drain().is_empty());
+        drop(controller);
+        advance.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(wait).unwrap(), (960, true));
+    }
+
+    #[test]
     fn renderer_failure_is_reported_for_the_current_request() {
-        let controller = RenderController::start(|_, _| Err("fixture failure".to_owned())).unwrap();
+        let controller =
+            RenderController::start(|_, _, _| Err("fixture failure".to_owned())).unwrap();
         let (_, first) = Browser::new(PageSource::Guide).unwrap();
         controller.submit(first.clone(), 960).unwrap();
         let result = await_result(&controller);
@@ -356,7 +440,7 @@ mod tests {
 
     #[test]
     fn scheduler_capacity_and_viewport_checks_do_not_mutate_state() {
-        let controller = RenderController::start(|_, width| Ok(empty_display(width))).unwrap();
+        let controller = RenderController::start(|_, width, _| Ok(empty_display(width))).unwrap();
         for id in 1..=MAX_TABS as u64 {
             controller
                 .submit(

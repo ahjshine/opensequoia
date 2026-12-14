@@ -95,3 +95,23 @@ Accepted 0.2 GUI graph: three Rust crates, 34 registry dependencies; **54 tests 
 6. Establish signing/security intake, external sync/extension service availability and codec/DRM licensing; these block a production release but do not authorize removing retained features.
 
 Evidence: evidence/verification/root2-gui-verification.json and root2-gui-*.log; docs/reviews/application-wave2.md; model2/ui2/process2 handoffs and review3 logs; evidence/benchmarks/brave-idle.json; versioned artifact/build records and Craft report/ledger/handoffs under docs/investigations and evidence/artifacts.
+
+### Local reading and navigation wave (2026-12-14, base a3b42a3)
+
+The repository's full completion criteria and remote-content gates remain in force.
+Each owner reads the four required records, adds meaningful regressions and reports
+results, limits and next steps. Root integrates and verifies the shared checkout.
+
+| ID | Owner and exclusive files | Acceptance before implementation |
+|---|---|---|
+| S04c | styles, crates/engine/src/css.rs, crates/engine/tests/css_extended.rs, docs/testing/css-subset.md | Support bounded RGB colours, universal selectors and important declarations with correct cascade across inline/sheet and shorthand/longhand. Keep unsupported accounting, limits and all old tests. |
+| S02e | lifecycle, crates/app/src/controller.rs and worker.rs | Cancel superseded and closed render work and stop active renderer on shutdown. Preserve timeouts, cleanup and stale rejection. Verify active cancellation and real child cleanup with positive controls. |
+| S02f | root, other application code, fixtures, scripts, CI, records | Reopen closed tabs safely, keyboard tab navigation, accessible reading controls and built-in pages, regression and real process/native smoke tests, package checks. |
+| R05 | independent reviewer, read only | Verify changed boundaries, smoke oracles, resource limits and unsafe invariants, report unresolved risks. |
+
+Local handoff for S02e, S02f, S04c and R05 is in
+[the verification record](evidence/automation/2026-12-14-local-reading.md)
+and [reproduction guide](docs/testing/local-reading.md). Windows runtime
+acceptance remains separate from cross-target lint and macOS session tests.
+The 8 MiB retention target applies to UI display buffers. It does not settle
+peak RAM, pending-result storage or the equivalent Brave comparison.

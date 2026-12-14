@@ -1,12 +1,12 @@
 //! Native browser coordinator. DOM/file/process work runs in the controller.
 //! HWND data never holds Rust pointers; borrows end before reentrant OS calls.
 
+use crate::frames::Frames;
 use crate::{
     browser::{Browser, LoadReason, LoadRequest, LoadStatus, PageSource, TabId},
     chrome::{self, Action, Chrome, Snapshot},
     controller::{RenderController, RenderResult},
 };
-use opensequoia_engine::DisplayList;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -32,7 +32,8 @@ struct State {
     controller: RenderController,
     initial: Option<LoadRequest>,
     chrome: Option<Rc<Chrome>>,
-    frames: BTreeMap<TabId, Rc<DisplayList>>,
+    frames: Frames,
+    cycle_recent: bool,
     scrolls: BTreeMap<TabId, i32>,
     width: u32,
     height: u32,
@@ -79,7 +80,8 @@ fn run_mode(source: PageSource, smoke: Option<bool>) -> Result<(), String> {
             controller,
             initial: Some(initial),
             chrome: None,
-            frames: BTreeMap::new(),
+            frames: Frames::default(),
+            cycle_recent: false,
             scrolls: BTreeMap::new(),
             width: 960,
             height: 640,
@@ -118,11 +120,11 @@ fn run_mode(source: PageSource, smoke: Option<bool>) -> Result<(), String> {
             );
         }
         Smoke::App { stage, .. } => {
-            if stage != 10 {
+            if stage != 13 {
                 return Err(format!("application smoke did not finish (stage {stage})"));
             }
             println!(
-                "APP_SMOKE_OK navigation=1 back=1 forward=1 tabs=1 close_reset=1 native_controls=1 child_rendered=1 paints={}",
+                "APP_SMOKE_OK navigation=1 back=1 forward=1 tabs=1 restore=1 close_reset=1 native_controls=1 child_rendered=1 paints={}",
                 final_state.total_paints
             );
         }
@@ -213,6 +215,9 @@ fn native_loop() -> Result<(), String> {
                     } else {
                         Err("native loop failed".to_owned())
                     };
+                }
+                if message.message == WM_KEYUP && message.wParam == usize::from(VK_CONTROL) {
+                    state(|s| s.browser.finish_cycle());
                 }
                 if message.message == WM_KEYDOWN {
                     if message.wParam == usize::from(VK_ESCAPE) {
@@ -407,6 +412,11 @@ fn on_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
             }
             0
         }
+        WM_ACTIVATEAPP if wparam == 0 => {
+            state(|s| s.browser.finish_cycle());
+            // SAFETY: Forward the original parameters on the owning UI thread.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_CLOSE => {
             // SAFETY: Destroy our UI-thread HWND; no borrowed Rust state is live.
             unsafe {
@@ -451,6 +461,7 @@ fn refresh(hwnd: HWND, address: bool) -> Result<(), String> {
                     .map(|t| (t.id(), t.source().title()))
                     .collect(),
                 active: tab.id(),
+                can_restore: s.browser.can_restore(),
                 can_back: tab.can_back(),
                 can_forward: tab.can_forward(),
                 address: address.then(|| tab.source().address()),
@@ -521,7 +532,36 @@ fn act(hwnd: HWND, action: Action) -> Result<(), String> {
         _ => None,
     };
     let request = state(|s| {
+        let previous = s.browser.active().id();
+        s.notice = None;
         let request = match action {
+            Action::Restore => s.browser.restore().map(Some),
+            Action::ToggleRecent => {
+                s.browser.finish_cycle();
+                s.cycle_recent = !s.cycle_recent;
+                s.notice = Some(
+                    if s.cycle_recent {
+                        "Ctrl+Tab cycles by recent use"
+                    } else {
+                        "Ctrl+Tab cycles in tab order"
+                    }
+                    .to_owned(),
+                );
+                Ok(None)
+            }
+            Action::Number(n) => {
+                let tabs = s.browser.tabs();
+                let target = if n == 9 {
+                    tabs.last()
+                } else {
+                    tabs.get(usize::from(n - 1))
+                };
+                if let Some(id) = target.map(|tab| tab.id()) {
+                    s.browser.select(id).map(|_| None)
+                } else {
+                    Ok(None)
+                }
+            }
             Action::Back => s.browser.back().map(Some),
             Action::Forward => s.browser.forward().map(Some),
             Action::Reload => s.browser.reload().map(Some),
@@ -532,12 +572,19 @@ fn act(hwnd: HWND, action: Action) -> Result<(), String> {
                 .map(Some),
             Action::CloseTab => {
                 let id = s.browser.active().id();
-                s.controller.cancel(id);
-                s.frames.remove(&id);
-                s.scrolls.remove(&id);
-                s.browser.close(id)
+                let result = s.browser.close(id);
+                if result.is_ok() {
+                    s.controller.cancel(id);
+                    s.frames.remove(&id);
+                    s.scrolls.remove(&id);
+                }
+                result
             }
             Action::Select(id) => s.browser.select(id).map(|_| None),
+            Action::NextTab | Action::PreviousTab if s.cycle_recent => {
+                s.browser.cycle_recent(action == Action::PreviousTab);
+                Ok(None)
+            }
             Action::NextTab => {
                 s.browser.select_relative(1);
                 Ok(None)
@@ -548,18 +595,20 @@ fn act(hwnd: HWND, action: Action) -> Result<(), String> {
             }
             Action::FocusAddress => Ok(None),
         };
-        request.map_err(|e| e.to_string())
+        request
+            .map(|request| (request, previous != s.browser.active().id()))
+            .map_err(|e| e.to_string())
     })
     .ok_or("browser state unavailable")?;
     match request {
-        Ok(Some(request)) => queue(hwnd, request),
-        Ok(None) => {
-            refresh(hwnd, true)?;
+        Ok((Some(request), _)) => queue(hwnd, request),
+        Ok((None, changed)) => {
+            refresh(hwnd, changed)?;
             rerender_if_needed(hwnd)
         }
         Err(e) => {
             state(|s| s.notice = Some(e));
-            refresh(hwnd, false)
+            refresh(hwnd, action == Action::Go)
         }
     }
 }
@@ -618,7 +667,7 @@ fn accept_replies(
         let completion = reply.result.as_ref().map(|_| ()).map_err(Clone::clone);
         if s.browser.complete(reply.key, completion) {
             if let Ok(display) = reply.result {
-                s.frames.insert(reply.key.tab, Rc::new(display));
+                s.frames.insert(&s.browser, reply.key.tab, display);
             }
             clamp_scroll(s, reply.key.tab);
             changed = true;
@@ -668,11 +717,11 @@ fn resize(hwnd: HWND) -> Result<(), String> {
     Ok(())
 }
 fn clamp_scroll(s: &mut State, id: TabId) {
-    let max = s
-        .frames
-        .get(&id)
-        .map(|d| i32::try_from(d.height.saturating_sub(s.height)).unwrap_or(i32::MAX))
-        .unwrap_or(0);
+    // A discarded tab retains its reading position while being rebuilt.
+    let Some(frame) = s.frames.get(&id) else {
+        return;
+    };
+    let max = i32::try_from(frame.height.saturating_sub(s.height)).unwrap_or(i32::MAX);
     let value = s.scrolls.entry(id).or_insert(0);
     *value = (*value).clamp(0, max);
 }
@@ -714,7 +763,7 @@ fn smoke_tick(hwnd: HWND) -> Result<(), String> {
             return Ok(None);
         }
         let expected = match stage {
-            1 | 3 | 6 | 8 => PageSource::Guide,
+            1 | 3 | 6 | 8 | 10 | 12 => PageSource::Guide,
             _ => PageSource::Welcome,
         };
         if *s.browser.active().source() != expected {
@@ -729,10 +778,11 @@ fn smoke_tick(hwnd: HWND) -> Result<(), String> {
         } else {
             "OpenSequoia"
         };
-        if !frame.items.first().is_some_and(|item| match item {
-            opensequoia_engine::DisplayItem::Text(run) => run.text == expected_word,
-            opensequoia_engine::DisplayItem::Fill(_) => false,
-        }) {
+        let first_text = frame.items.iter().find_map(|item| match item {
+            opensequoia_engine::DisplayItem::Text(run) => Some(run.text.as_str()),
+            opensequoia_engine::DisplayItem::Fill(_) => None,
+        });
+        if first_text != Some(expected_word) {
             return Err(format!("native smoke content mismatch at stage {stage}"));
         }
         if stage == 5 && s.browser.active().id() == first {
@@ -751,8 +801,16 @@ fn smoke_tick(hwnd: HWND) -> Result<(), String> {
             6 => Action::Select(first),
             7 => Action::CloseTab,
             8 => Action::CloseTab,
-            9 => {
-                s.smoke = Smoke::App { stage: 10, first };
+            9 => Action::Restore,
+            10 => {
+                if s.browser.tabs().len() != 2 || !s.browser.active().can_back() {
+                    return Err("reopen failed to restore tab history".into());
+                }
+                Action::Back
+            }
+            11 => Action::Forward,
+            12 => {
+                s.smoke = Smoke::App { stage: 13, first };
                 return Ok(Some(None));
             }
             _ => return Ok(None),
@@ -825,7 +883,8 @@ mod tests {
             controller: RenderController::new().unwrap(),
             initial: None,
             chrome: None,
-            frames: BTreeMap::new(),
+            frames: Frames::default(),
+            cycle_recent: false,
             scrolls: BTreeMap::new(),
             width: 960,
             height: 640,
@@ -868,7 +927,7 @@ mod tests {
         assert!(reflow.key.generation > initial.key.generation);
         assert_eq!(s.browser.active().history_len(), 1);
         assert!(matches!(s.browser.active().status(), LoadStatus::Loading));
-        assert_eq!(s.frames[&initial.key.tab].width, 960);
+        assert_eq!(s.frames.get(&initial.key.tab).unwrap().width, 960);
         let (changed, pending) = accept_replies(
             &mut s,
             vec![RenderResult {
@@ -879,7 +938,7 @@ mod tests {
         .unwrap();
         assert!(changed && pending.is_none());
         assert!(matches!(s.browser.active().status(), LoadStatus::Ready));
-        assert_eq!(s.frames[&initial.key.tab].width, 640);
+        assert_eq!(s.frames.get(&initial.key.tab).unwrap().width, 640);
         let (changed, pending) = accept_replies(
             &mut s,
             vec![RenderResult {
@@ -889,6 +948,6 @@ mod tests {
         )
         .unwrap();
         assert!(!changed && pending.is_none());
-        assert_eq!(s.frames[&initial.key.tab].width, 640);
+        assert_eq!(s.frames.get(&initial.key.tab).unwrap().width, 640);
     }
 }

@@ -9,6 +9,7 @@ use std::{fmt, path::PathBuf};
 pub const MAX_TABS: usize = 32;
 pub const MAX_HISTORY: usize = 128;
 pub const MAX_ADDRESS_BYTES: usize = 4096;
+const MAX_CLOSED: usize = 8;
 const MAX_FAILURE_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +123,7 @@ pub enum NavigationError {
     HistoryLimit,
     UnknownTab,
     NoHistory,
+    NoClosedTab,
     CounterExhausted,
 }
 
@@ -134,6 +136,7 @@ impl fmt::Display for NavigationError {
                 formatter.write_str("The development history limit is 128 entries")
             }
             Self::UnknownTab => formatter.write_str("Tab is no longer open"),
+            Self::NoClosedTab => formatter.write_str("No recently closed tabs"),
             Self::NoHistory => formatter.write_str("No page in that direction"),
             Self::CounterExhausted => formatter.write_str("Navigation identifier limit reached"),
         }
@@ -214,7 +217,17 @@ impl Tab {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ClosedTab {
+    position: usize,
+    history: Vec<PageSource>,
+    index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Browser {
+    recent: Vec<TabId>,
+    cycle: Vec<TabId>,
+    closed: Vec<ClosedTab>,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
@@ -227,6 +240,9 @@ impl Browser {
         let request = tab.request(LoadReason::Navigation);
         Ok((
             Self {
+                recent: vec![tab.id],
+                cycle: Vec::new(),
+                closed: Vec::new(),
                 tabs: vec![tab],
                 active: 0,
                 next_tab_id: 2,
@@ -244,7 +260,7 @@ impl Browser {
         &self.tabs
     }
 
-    pub fn new_tab(&mut self) -> Result<LoadRequest, NavigationError> {
+    fn allocate_id(&mut self) -> Result<TabId, NavigationError> {
         if self.tabs.len() >= MAX_TABS {
             return Err(NavigationError::TabLimit);
         }
@@ -252,12 +268,81 @@ impl Browser {
             .next_tab_id
             .checked_add(1)
             .ok_or(NavigationError::CounterExhausted)?;
-        let tab = Tab::initial(TabId(self.next_tab_id), PageSource::Welcome);
-        let request = tab.request(LoadReason::Navigation);
-        self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+        let id = TabId(self.next_tab_id);
         self.next_tab_id = next;
-        Ok(request)
+        Ok(id)
+    }
+
+    pub fn new_tab(&mut self) -> Result<LoadRequest, NavigationError> {
+        let tab = Tab::initial(self.allocate_id()?, PageSource::Welcome);
+        Ok(self.open(self.tabs.len(), tab))
+    }
+
+    fn open(&mut self, position: usize, tab: Tab) -> LoadRequest {
+        let request = tab.request(LoadReason::Navigation);
+        self.tabs.insert(position, tab);
+        self.activate(position);
+        request
+    }
+
+    pub fn can_restore(&self) -> bool {
+        !self.closed.is_empty() && self.tabs.len() < MAX_TABS
+    }
+
+    pub fn restore(&mut self) -> Result<LoadRequest, NavigationError> {
+        if self.closed.is_empty() {
+            return Err(NavigationError::NoClosedTab);
+        }
+        // Check both limits before consuming the entry. Content is loaded
+        // through normal navigation with a fresh identity and no cached frame.
+        let id = self.allocate_id()?;
+        let closed = self.closed.pop().ok_or(NavigationError::NoClosedTab)?;
+        Ok(self.open(
+            closed.position.min(self.tabs.len()),
+            Tab {
+                id,
+                history: closed.history,
+                index: closed.index,
+                generation: 1,
+                status: LoadStatus::Loading,
+            },
+        ))
+    }
+
+    pub fn recent(&self) -> &[TabId] {
+        &self.recent
+    }
+
+    fn touch(&mut self, index: usize) {
+        self.active = index;
+        let id = self.active().id;
+        self.recent.retain(|&other| other != id);
+        self.recent.insert(0, id);
+    }
+
+    fn activate(&mut self, index: usize) {
+        self.finish_cycle();
+        self.touch(index);
+    }
+
+    /// Freeze the order during a chord. A new chord starts from the last
+    /// activation, even if the previous one stopped mid-cycle.
+    pub fn cycle_recent(&mut self, reverse: bool) {
+        if self.cycle.is_empty() {
+            self.cycle.clone_from(&self.recent);
+        }
+        if reverse {
+            self.cycle.rotate_right(1);
+        } else {
+            self.cycle.rotate_left(1);
+        }
+        if let Some(index) = self.tabs.iter().position(|t| t.id == self.cycle[0]) {
+            self.touch(index);
+        }
+    }
+
+    pub fn finish_cycle(&mut self) {
+        self.cycle.clear();
     }
 
     pub fn select(&mut self, id: TabId) -> Result<bool, NavigationError> {
@@ -267,7 +352,7 @@ impl Browser {
             .position(|tab| tab.id == id)
             .ok_or(NavigationError::UnknownTab)?;
         let changed = index != self.active;
-        self.active = index;
+        self.activate(index);
         Ok(changed)
     }
 
@@ -275,7 +360,7 @@ impl Browser {
         let next =
             (self.active as i64 + i64::from(direction)).rem_euclid(self.tabs.len() as i64) as usize;
         let changed = next != self.active;
-        self.active = next;
+        self.activate(next);
         changed
     }
 
@@ -287,24 +372,32 @@ impl Browser {
             .iter()
             .position(|tab| tab.id == id)
             .ok_or(NavigationError::UnknownTab)?;
-        if self.tabs.len() == 1 {
-            let next = self
-                .next_tab_id
-                .checked_add(1)
-                .ok_or(NavigationError::CounterExhausted)?;
-            let tab = Tab::initial(TabId(self.next_tab_id), PageSource::Welcome);
-            let request = tab.request(LoadReason::Navigation);
-            self.tabs[0] = tab;
-            self.active = 0;
-            self.next_tab_id = next;
-            return Ok(Some(request));
+        let replacement = if self.tabs.len() == 1 {
+            Some(Tab::initial(self.allocate_id()?, PageSource::Welcome))
+        } else {
+            None
+        };
+        let tab = self.tabs.remove(index);
+        self.recent.retain(|&other| other != id);
+        if tab.history != [PageSource::Welcome] {
+            if self.closed.len() == MAX_CLOSED {
+                self.closed.remove(0);
+            }
+            self.closed.push(ClosedTab {
+                position: index,
+                history: tab.history,
+                index: tab.index,
+            });
         }
-        self.tabs.remove(index);
-        if index < self.active {
-            self.active -= 1;
-        } else if index == self.active {
-            self.active = index.min(self.tabs.len() - 1);
+        if let Some(tab) = replacement {
+            return Ok(Some(self.open(0, tab)));
         }
+        let next = if index < self.active {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len() - 1)
+        };
+        self.activate(next);
         Ok(None)
     }
 
@@ -645,7 +738,7 @@ mod tests {
             sequence = sequence
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            let request = match (sequence >> 32) % 10 {
+            let request = match (sequence >> 32) % 13 {
                 0 => model.new_tab().ok(),
                 1 => model.back().ok(),
                 2 => model.forward().ok(),
@@ -663,6 +756,11 @@ mod tests {
                 }
                 7 => {
                     model.select_relative(1);
+                    None
+                }
+                9 => model.restore().ok(),
+                10 | 11 => {
+                    model.cycle_recent(sequence & 1 == 0);
                     None
                 }
                 8 => model.close(model.active().id()).unwrap(),
@@ -691,6 +789,12 @@ mod tests {
             let identities: std::collections::HashSet<_> =
                 model.tabs().iter().map(Tab::id).collect();
             assert_eq!(identities.len(), model.tabs().len());
+            assert_eq!(model.recent.len(), identities.len());
+            assert_eq!(model.recent[0], model.active().id());
+            for id in &identities {
+                assert!(model.recent.contains(id));
+            }
+            assert!(model.closed.len() <= MAX_CLOSED);
             for tab in model.tabs() {
                 assert!((1..=MAX_HISTORY).contains(&tab.history_len()));
                 assert!(tab.history_index() < tab.history_len());
@@ -701,5 +805,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn brave_cycle_is_stable_until_release_and_restarts_after_close() {
+        let (mut b, a) = browser();
+        let second = b.new_tab().unwrap().key.tab;
+        let third = b.new_tab().unwrap().key.tab;
+        b.select_relative(1);
+        assert_eq!(b.active().id(), a.key.tab);
+        for (reverse, expected) in [(false, third), (false, second), (true, third)] {
+            b.cycle_recent(reverse);
+            assert_eq!(b.active().id(), expected);
+        }
+        b.finish_cycle();
+        b.cycle_recent(false);
+        assert_eq!(b.active().id(), second);
+        b.close(second).unwrap();
+        assert_eq!(b.active().id(), third);
+        b.cycle_recent(false);
+        assert_eq!(b.active().id(), a.key.tab);
+    }
+
+    #[test]
+    fn restore_recreates_position_and_history_without_reviving_old_requests() {
+        let (mut b, first) = browser();
+        let middle = b.new_tab().unwrap();
+        b.navigate(PageSource::Guide).unwrap();
+        let pending = b.back().unwrap();
+        let last = b.new_tab().unwrap();
+        b.close(middle.key.tab).unwrap();
+        b.close(last.key.tab).unwrap(); // untouched new tab
+        let restored = b.restore().unwrap();
+        assert_eq!(b.tabs()[0].id(), first.key.tab);
+        assert_eq!(b.tabs()[1].id(), restored.key.tab);
+        assert!(restored.key.tab > last.key.tab);
+        assert!(!b.complete(pending.key, Ok(())));
+        assert_eq!(b.active().history_len(), 2);
+        assert_eq!(b.forward().unwrap().source, PageSource::Guide);
+        assert_eq!(b.restore(), Err(NavigationError::NoClosedTab));
+    }
+
+    #[test]
+    fn restore_stack_is_bounded_lifo_and_failed_restore_is_atomic() {
+        let (mut b, _) = browser();
+        for i in 0..=MAX_CLOSED {
+            b.navigate(PageSource::Local(format!("doc-{i}.html").into()))
+                .unwrap();
+            b.close(b.active().id()).unwrap();
+        }
+        for _ in 1..MAX_TABS {
+            b.new_tab().unwrap();
+        }
+        let full = b.clone();
+        assert_eq!(b.restore(), Err(NavigationError::TabLimit));
+        assert_eq!(b, full);
+        for _ in 1..MAX_TABS {
+            b.close(b.active().id()).unwrap();
+        }
+        for i in (1..=MAX_CLOSED).rev() {
+            assert_eq!(
+                b.restore().unwrap().source.address(),
+                format!("doc-{i}.html")
+            );
+        }
+        assert_eq!(b.restore(), Err(NavigationError::NoClosedTab));
     }
 }

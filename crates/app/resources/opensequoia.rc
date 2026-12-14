@@ -19,7 +19,7 @@ BEGIN
    VALUE "OriginalFilename", "opensequoia.exe\0"
    VALUE "ProductName", "OpenSequoia\0"
    VALUE "ProductVersion", "0.2.0\0"
-   VALUE "LegalCopyright", "OpenSequoia contributors; MPL-2.0\0"
+   VALUE "LegalCopyright", "OpenSequoia contributors; MIT\0"
   END
  END
  BLOCK "VarFileInfo"
