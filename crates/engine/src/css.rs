@@ -1,27 +1,29 @@
 //! Deliberately small CSS subset: `<style>` element text and `style=""` attributes only.
 //!
-//! Supported selectors: type, `.class`, `#id`, type.class/type#id and comma-separated lists.
+//! Supported selectors: universal, type, `.class`, `#id`, type.class/type#id and comma-separated lists.
 //! Supported declarations: color, background-color, font-size (1-256 px), font-weight
 //! (normal|bold), text-align (left|center|right), margin/margin-* and padding/padding-*
 //! (1-4 px values), background (single colour or `none`), border (1-3 token
 //! width/style/colour shorthand)/border-width/border-style(solid|none)/border-color, display
-//! (block|inline|none). Everything else is skipped and counted, never fatal.
+//! (block|inline|none). The author cascade supports !important; colours include
+//! integer rgb(). Unsupported declarations are skipped and counted.
 //!
 //! This is explicitly not CSS conformance: no combinators, pseudo-classes, attribute or
-//! universal selectors, `!important`, inheritance of box properties, or units other than px.
+//! namespace selectors, inheritance of box properties, or lengths other than px.
 
 use html5ever::ns;
 
 use crate::dom::{Node, NodeKind};
 use crate::{Color, MAX_NODES};
 
-/// Inline `style` attributes outrank every selector in the subset.
+/// Inline `style` outranks selectors of the same importance.
 const INLINE_SPECIFICITY: u32 = 1000;
 const MAX_CSS_RULES: usize = 4096;
+const MAX_CSS_SELECTORS: usize = 4096;
 const MAX_CSS_SELECTOR_BYTES: usize = 256;
 /// Explicitly bounded px input; absurd lengths become unsupported rather than fatal.
 const MAX_PX: u32 = 100_000;
-/// IPC display schema v1 represents `font_size` as 1..=256; larger CSS values are
+/// IPC display schema v2 represents `font_size` as 1..=256; larger CSS values are
 /// unsupported in this subset rather than producing a display run the wire rejects.
 const MAX_FONT_SIZE: u32 = 256;
 
@@ -143,11 +145,32 @@ impl Selector {
     }
 }
 
-/// One declaration block after shorthand expansion; a later declaration in the same block wins.
+/// Split *before* expanding shorthands, so a normal shorthand cannot erase an
+/// important longhand in the same block. Most blocks have no important values.
+#[derive(Debug, Clone, Default)]
+struct DeclarationBlock {
+    normal: Declared,
+    important: Option<Box<Declared>>,
+}
+
+impl DeclarationBlock {
+    fn apply(&self, cascade: &mut Cascade, specificity: u32, order: u32) {
+        cascade.merge(&self.normal, specificity, order);
+        if let Some(values) = &self.important {
+            // Place important declarations in a disjoint range above even
+            // normal inline styles, preserving specificity within each range.
+            const IMPORTANT_OFFSET: u32 = INLINE_SPECIFICITY + 1;
+            cascade.merge(values, IMPORTANT_OFFSET + specificity, order);
+        }
+    }
+}
+
+/// One importance level after shorthand expansion. A later declaration wins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Declared {
     color: Option<Color>,
-    background: Option<Color>,
+    // Outer None means absent. Some(None) explicitly clears an earlier fill.
+    background: Option<Option<Color>>,
     font_size: Option<u32>,
     font_weight: Option<bool>,
     text_align: Option<TextAlign>,
@@ -161,7 +184,7 @@ struct Declared {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slot<T> {
-    specificity: u32,
+    priority: u32,
     order: u32,
     value: T,
 }
@@ -169,7 +192,7 @@ struct Slot<T> {
 #[derive(Debug, Default)]
 struct Cascade {
     color: Option<Slot<Color>>,
-    background: Option<Slot<Color>>,
+    background: Option<Slot<Option<Color>>>,
     font_size: Option<Slot<u32>>,
     font_weight: Option<Slot<bool>>,
     text_align: Option<Slot<TextAlign>>,
@@ -181,17 +204,17 @@ struct Cascade {
     border_color: Option<Slot<Color>>,
 }
 
-fn set<T>(slot: &mut Option<Slot<T>>, specificity: u32, order: u32, value: Option<T>) {
+fn set<T>(slot: &mut Option<Slot<T>>, priority: u32, order: u32, value: Option<T>) {
     let Some(value) = value else {
         return;
     };
     let wins = match slot {
         None => true,
-        Some(current) => (specificity, order) > (current.specificity, current.order),
+        Some(current) => (priority, order) > (current.priority, current.order),
     };
     if wins {
         *slot = Some(Slot {
-            specificity,
+            priority,
             order,
             value,
         });
@@ -199,57 +222,42 @@ fn set<T>(slot: &mut Option<Slot<T>>, specificity: u32, order: u32, value: Optio
 }
 
 impl Cascade {
-    fn merge(&mut self, declared: &Declared, specificity: u32, order: u32) {
-        set(&mut self.color, specificity, order, declared.color);
-        set(
-            &mut self.background,
-            specificity,
-            order,
-            declared.background,
-        );
-        set(&mut self.font_size, specificity, order, declared.font_size);
-        set(
-            &mut self.font_weight,
-            specificity,
-            order,
-            declared.font_weight,
-        );
-        set(
-            &mut self.text_align,
-            specificity,
-            order,
-            declared.text_align,
-        );
-        set(&mut self.display, specificity, order, declared.display);
+    fn merge(&mut self, declared: &Declared, priority: u32, order: u32) {
+        set(&mut self.color, priority, order, declared.color);
+        set(&mut self.background, priority, order, declared.background);
+        set(&mut self.font_size, priority, order, declared.font_size);
+        set(&mut self.font_weight, priority, order, declared.font_weight);
+        set(&mut self.text_align, priority, order, declared.text_align);
+        set(&mut self.display, priority, order, declared.display);
         for index in 0..4 {
             set(
                 &mut self.margin[index],
-                specificity,
+                priority,
                 order,
                 declared.margin[index],
             );
             set(
                 &mut self.padding[index],
-                specificity,
+                priority,
                 order,
                 declared.padding[index],
             );
         }
         set(
             &mut self.border_width,
-            specificity,
+            priority,
             order,
             declared.border_width,
         );
         set(
             &mut self.border_style,
-            specificity,
+            priority,
             order,
             declared.border_style,
         );
         set(
             &mut self.border_color,
-            specificity,
+            priority,
             order,
             declared.border_color,
         );
@@ -259,7 +267,7 @@ impl Cascade {
         let color = self.color.map_or(base.color, |slot| slot.value);
         ComputedStyle {
             color,
-            background: self.background.map(|slot| slot.value),
+            background: self.background.and_then(|slot| slot.value),
             font_size: self.font_size.map_or(base.font_size, |slot| slot.value),
             bold: self.font_weight.map_or(base.bold, |slot| slot.value),
             align: self.text_align.map_or(base.align, |slot| slot.value),
@@ -330,7 +338,49 @@ fn named_color(value: &str) -> Option<Color> {
     Some(Color { r, g, b })
 }
 
+/// Opaque integer RGB only. Legacy comma syntax requires one unit throughout.
+/// Reject values outside this subset instead of approximating valid CSS.
+fn parse_rgb(body: &str) -> Option<Color> {
+    fn channel(token: &str) -> Option<u8> {
+        let number = token.strip_suffix('%').unwrap_or(token);
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value = number.parse::<u8>().ok()?;
+        if token.ends_with('%') {
+            return (value <= 100).then_some(((u16::from(value) * 255 + 50) / 100) as u8);
+        }
+        Some(value)
+    }
+
+    fn triple<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<[&'a str; 3]> {
+        let values = [parts.next()?, parts.next()?, parts.next()?];
+        parts.next().is_none().then_some(values)
+    }
+
+    let [r, g, b] = if body.contains(',') {
+        let parts = triple(body.split(',').map(str::trim_ascii))?;
+        if parts
+            .iter()
+            .any(|part| part.ends_with('%') != parts[0].ends_with('%'))
+        {
+            return None;
+        }
+        parts
+    } else {
+        triple(body.split_ascii_whitespace())?
+    };
+    Some(Color {
+        r: channel(r)?,
+        g: channel(g)?,
+        b: channel(b)?,
+    })
+}
+
 fn parse_color(value: &str) -> Option<Color> {
+    if let Some(body) = value.strip_prefix("rgb(") {
+        return parse_rgb(body.strip_suffix(')')?);
+    }
     let Some(hex) = value.strip_prefix('#') else {
         return named_color(value);
     };
@@ -428,7 +478,18 @@ fn set_border(declared: &mut Declared, value: &str) -> bool {
     let mut style = None;
     let mut color = None;
     let mut count = 0usize;
-    for token in value.split_whitespace() {
+    // Preserve spaces inside rgb(...). parse_color still validates the entire
+    // token, including parentheses, so malformed functions fail atomically.
+    let mut inside = false;
+    let tokens = value.split(|ch: char| {
+        match ch {
+            '(' => inside = true,
+            ')' => inside = false,
+            _ => {}
+        }
+        !inside && ch.is_ascii_whitespace()
+    });
+    for token in tokens.filter(|token| !token.is_empty()) {
         count += 1;
         if count > 3 {
             return false;
@@ -472,26 +533,20 @@ fn set_border(declared: &mut Declared, value: &str) -> bool {
     true
 }
 
-fn set_background(declared: &mut Declared, value: &str) -> bool {
-    if value == "none" {
-        declared.background = None;
-        return true;
-    }
-    if value.split_whitespace().count() != 1 {
-        return false;
-    }
-    set_color(&mut declared.background, value)
-}
-
 fn apply_declaration(declared: &mut Declared, name: &str, value: &str) -> bool {
-    // `!important`, CSS-wide keywords and functions are outside the subset.
-    if value.contains('!') || value.contains('(') {
-        return false;
-    }
     match name {
         "color" => set_color(&mut declared.color, value),
-        "background" => set_background(declared, value),
-        "background-color" => set_color(&mut declared.background, value),
+        "background" if value == "none" => {
+            declared.background = Some(None);
+            true
+        }
+        "background" | "background-color" => {
+            let Some(color) = parse_color(value) else {
+                return false;
+            };
+            declared.background = Some(Some(color));
+            true
+        }
         "font-size" => set_font_size(&mut declared.font_size, value),
         "font-weight" => match value {
             "normal" => {
@@ -574,9 +629,9 @@ fn apply_declaration(declared: &mut Declared, name: &str, value: &str) -> bool {
     }
 }
 
-fn parse_declarations(text: &str, unsupported: &mut usize) -> Declared {
+fn parse_declarations(text: &str, unsupported: &mut usize) -> DeclarationBlock {
     let text = strip_comments(text);
-    let mut declared = Declared::default();
+    let mut declared = DeclarationBlock::default();
     for piece in text.split(';') {
         let piece = piece.trim();
         if piece.is_empty() {
@@ -590,7 +645,18 @@ fn parse_declarations(text: &str, unsupported: &mut usize) -> Declared {
         // CSS keywords and colour names are ASCII case-insensitive; hex digits are
         // lowercased harmlessly. Only names/values are normalized, never document text.
         let value = piece[colon + 1..].trim().to_ascii_lowercase();
-        if name.is_empty() || value.is_empty() || !apply_declaration(&mut declared, &name, &value) {
+        let (target, value) = match value.split_once('!') {
+            None => (&mut declared.normal, value.as_str()),
+            Some((raw, marker)) if marker.trim_ascii_start() == "important" => (
+                declared.important.get_or_insert_default().as_mut(),
+                raw.trim_ascii_end(),
+            ),
+            Some(_) => {
+                *unsupported += 1;
+                continue;
+            }
+        };
+        if name.is_empty() || value.is_empty() || !apply_declaration(target, &name, value) {
             *unsupported += 1;
         }
     }
@@ -602,6 +668,8 @@ fn strip_comments(text: &str) -> String {
     let mut rest = text;
     while let Some(start) = rest.find("/*") {
         output.push_str(&rest[..start]);
+        // Keep neighbouring tokens separate (e.g. imp/**/ortant and 1/**/2).
+        output.push(' ');
         match rest[start + 2..].find("*/") {
             Some(end) => rest = &rest[start + 2 + end + 2..],
             None => {
@@ -622,7 +690,8 @@ fn parse_selector(text: &str) -> Option<Selector> {
     let mut class = None;
     let mut id = None;
     let mut chars = text.chars().peekable();
-    while let Some(&ch) = chars.peek() {
+    let universal = chars.next_if_eq(&'*').is_some();
+    while !universal && let Some(&ch) = chars.peek() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             element.push(ch.to_ascii_lowercase());
             chars.next();
@@ -650,10 +719,10 @@ fn parse_selector(text: &str) -> Option<Selector> {
                 id = Some(name);
             }
         }
-        // Combinators, pseudo-classes, attribute and universal selectors are unsupported.
+        // Combinators, pseudo-classes, attribute and namespace selectors are unsupported.
         Some(_) => return None,
     }
-    if element.is_empty() && class.is_none() && id.is_none() {
+    if !universal && element.is_empty() && class.is_none() && id.is_none() {
         return None;
     }
     let specificity = u32::from(!element.is_empty())
@@ -670,25 +739,35 @@ fn parse_selector(text: &str) -> Option<Selector> {
 #[derive(Debug, Clone)]
 struct Rule {
     selectors: Vec<Selector>,
-    declared: Declared,
+    declared: DeclarationBlock,
 }
 
 /// Parse a bounded stylesheet body. Unsupported selectors/declarations are skipped and counted.
-fn parse_stylesheet(text: &str, unsupported: &mut usize, budget: usize) -> Vec<Rule> {
+fn parse_stylesheet(
+    text: &str,
+    unsupported: &mut usize,
+    rules: &mut Vec<Rule>,
+    selectors_left: &mut usize,
+) {
     let text = strip_comments(text);
-    let mut rules = Vec::new();
     let mut position = 0;
     while let Some(open) = text[position..].find('{') {
         let open = position + open;
-        let prelude = text[position..open].trim().to_string();
+        let prelude = text[position..open].trim();
         let Some(close) = text[open + 1..].find('}') else {
             *unsupported += 1;
-            return rules;
+            return;
         };
         let close = open + 1 + close;
         let body = &text[open + 1..close];
         position = close + 1;
-        if prelude.is_empty() || prelude.starts_with('@') || rules.len() >= budget {
+        // Check the entire list before allocating any selectors. Truncating a
+        // list could change the winning specificity or match only some nodes.
+        if prelude.is_empty()
+            || prelude.starts_with('@')
+            || rules.len() >= MAX_CSS_RULES
+            || prelude.split(',').nth(*selectors_left).is_some()
+        {
             *unsupported += 1;
             continue;
         }
@@ -702,6 +781,10 @@ fn parse_stylesheet(text: &str, unsupported: &mut usize, budget: usize) -> Vec<R
         if selectors.is_empty() {
             continue;
         }
+        *selectors_left -= selectors.len();
+        // A selector list applies once at its highest matching specificity.
+        // Repeated universal selectors must not multiply per-node cascade work.
+        selectors.sort_unstable_by_key(|selector| std::cmp::Reverse(selector.specificity));
         rules.push(Rule {
             selectors,
             declared: parse_declarations(body, unsupported),
@@ -710,7 +793,6 @@ fn parse_stylesheet(text: &str, unsupported: &mut usize, budget: usize) -> Vec<R
     if !text[position..].trim().is_empty() {
         *unsupported += 1;
     }
-    rules
 }
 
 fn default_display(tag: &str) -> DisplayValue {
@@ -793,14 +875,14 @@ fn style_texts(nodes: &[Node]) -> Vec<String> {
 pub(crate) fn compute_styles(nodes: &[Node]) -> (Vec<ComputedStyle>, usize) {
     let mut unsupported = 0;
     let mut rules = Vec::new();
+    let mut selectors_left = MAX_CSS_SELECTORS;
     for text in style_texts(nodes) {
-        if rules.len() >= MAX_CSS_RULES {
+        if rules.len() >= MAX_CSS_RULES || selectors_left == 0 {
             // One count for each additional stylesheet skipped after the shared cap.
             unsupported += 1;
             continue;
         }
-        let budget = MAX_CSS_RULES - rules.len();
-        rules.extend(parse_stylesheet(&text, &mut unsupported, budget));
+        parse_stylesheet(&text, &mut unsupported, &mut rules, &mut selectors_left);
     }
     let initial = ComputedStyle::initial();
     let mut styles = vec![initial; nodes.len()];
@@ -823,14 +905,16 @@ pub(crate) fn compute_styles(nodes: &[Node]) -> (Vec<ComputedStyle>, usize) {
                 tag_defaults(tag, &mut base);
                 let mut cascade = Cascade::default();
                 for (order, rule) in rules.iter().enumerate() {
-                    for selector in &rule.selectors {
-                        if selector.matches(tag, class, id_attribute) {
-                            cascade.merge(
-                                &rule.declared,
-                                selector.specificity,
-                                u32::try_from(order).unwrap_or(u32::MAX),
-                            );
-                        }
+                    if let Some(selector) = rule
+                        .selectors
+                        .iter()
+                        .find(|selector| selector.matches(tag, class, id_attribute))
+                    {
+                        rule.declared.apply(
+                            &mut cascade,
+                            selector.specificity,
+                            u32::try_from(order).unwrap_or(u32::MAX),
+                        );
                     }
                 }
                 if let Some(inline) = attrs.iter().find(|attr| {
@@ -838,7 +922,7 @@ pub(crate) fn compute_styles(nodes: &[Node]) -> (Vec<ComputedStyle>, usize) {
                     local == "style"
                 }) {
                     let declared = parse_declarations(inline.value.as_ref(), &mut unsupported);
-                    cascade.merge(&declared, INLINE_SPECIFICITY, u32::MAX);
+                    declared.apply(&mut cascade, INLINE_SPECIFICITY, u32::MAX);
                 }
                 cascade.resolve(base)
             }

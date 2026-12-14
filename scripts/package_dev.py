@@ -6,17 +6,18 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import zipfile
 
 
 def main():
     workspace = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--executable", type=Path, default=workspace / "target/release/opensequoia.exe")
+    parser.add_argument("--executable", type=Path, help="package a separately built file without executing it")
     args = parser.parse_args()
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=workspace))
-    executable = args.executable.resolve()
+    executable = (args.executable or workspace / "target/release/opensequoia.exe").resolve()
     version = next(p["version"] for p in metadata["packages"] if p["name"] == "opensequoia")
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
         raise RuntimeError("development package version must be three numeric components")
@@ -52,7 +53,7 @@ def main():
         for file in payload_files:
             info = zipfile.ZipInfo(file.name, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            info.external_attr = 0o644 << 16
+            info.external_attr = 0o100644 << 16
             bundle.writestr(info, file.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     report = {"kind": "unsigned development renderer payload; not browser release/installer",
               "version": version, "target": "x86_64-pc-windows-msvc",
@@ -70,6 +71,11 @@ def main():
     (workspace / "evidence/artifacts/opensequoia-build.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (workspace / f"evidence/artifacts/opensequoia-{version}-build.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (workspace / "evidence/artifacts/THIRD_PARTY_NOTICES.txt").write_text("\n".join(notices), encoding="utf-8")
+    # Verify the development build before handing off its ZIP. Never launch a
+    # caller-supplied --executable or a historical binary as a side effect.
+    if args.executable is None:
+        subprocess.run([sys.executable, str(workspace / "scripts/check_payload.py")],
+                       cwd=workspace, check=True)
     print(json.dumps({key: value for key, value in report.items() if key != "registry_inventory"}, indent=2))
 
 

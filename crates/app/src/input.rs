@@ -16,6 +16,8 @@ pub enum Mode {
     Window { smoke_test: bool },
     Inspect,
     ProcessSmoke,
+    SessionSmoke,
+    MeasureTabs,
     AppSmoke,
     SandboxSmoke,
     SandboxDenialWorker { port: u16 },
@@ -57,6 +59,8 @@ pub fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stri
             match value.as_str() {
                 "--inspect" => Some(Mode::Inspect),
                 "--smoke-test" => Some(Mode::Window { smoke_test: true }),
+                "--measure-tabs" => Some(Mode::MeasureTabs),
+                "--session-smoke" => Some(Mode::SessionSmoke),
                 "--process-smoke" => Some(Mode::ProcessSmoke),
                 "--app-smoke" => Some(Mode::AppSmoke),
                 "--sandbox-smoke" => Some(Mode::SandboxSmoke),
@@ -81,6 +85,7 @@ pub fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, Stri
                     mode,
                     Mode::Help
                         | Mode::Version
+                        | Mode::SessionSmoke
                         | Mode::ProcessSmoke
                         | Mode::AppSmoke
                         | Mode::SandboxSmoke
@@ -137,8 +142,7 @@ pub(crate) fn check_local_path(path: &str) -> Result<(), String> {
         && matches!(bytes[2], b'/' | b'\\');
     if path.is_empty()
         || path.contains('\0')
-        || path.starts_with("\\\\")
-        || path.starts_with("//")
+        || matches!(bytes, [b'/' | b'\\', b'/' | b'\\', ..])
         || path
             .char_indices()
             .any(|(i, c)| c == ':' && !(drive_absolute && i == 1))
@@ -283,7 +287,12 @@ mod tests {
 
     impl Fixture {
         fn new(bytes: &[u8]) -> Self {
-            let directory = std::env::temp_dir().join(format!(
+            // macOS temp_dir can include /var, a symlink to /private/var.
+            // Resolve only the test root. Production input still rejects links.
+            let root = std::env::temp_dir();
+            #[cfg(unix)]
+            let root = root.canonicalize().unwrap();
+            let directory = root.join(format!(
                 "opensequoia-input-{}-{}",
                 std::process::id(),
                 NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
@@ -334,44 +343,34 @@ mod tests {
         assert!(parse(&["--unknown"]).is_err());
         assert!(parse(&["--renderer-worker", "sample.html"]).is_err());
         assert!(parse(&["--process-smoke", "sample.html"]).is_err());
+        assert!(parse(&["--session-smoke", "sample.html"]).is_err());
+        assert!(parse(&["--session-smoke", "--inspect"]).is_err());
         assert!(parse(&["a.html", "b.html"]).is_err());
         assert!(parse(&["--", "-sample.html"]).is_ok());
     }
 
     #[test]
     fn sandbox_probes_have_exact_local_arguments() {
+        let absolute = if cfg!(windows) {
+            "C:/tmp/opensequoia-probe/denied.bin"
+        } else {
+            "/tmp/opensequoia-probe/denied.bin"
+        };
         assert!(parse(&["--sandbox-smoke"]).is_ok());
-        assert!(
-            parse(&[
-                "--sandbox-denial-worker",
-                "C:/tmp/opensequoia-probe/denied.bin",
-                "65535"
-            ])
-            .is_ok()
-        );
+        assert!(parse(&["--sandbox-denial-worker", absolute, "65535"]).is_ok());
         for args in [
             vec!["--sandbox-smoke", "sample.html"],
             vec!["--sandbox-smoke", "--inspect"],
             vec!["--sandbox-denial-worker"],
-            vec!["--sandbox-denial-worker", "C:/tmp/denied.bin"],
+            vec!["--sandbox-denial-worker", absolute],
             vec!["--sandbox-denial-worker", "relative.bin", "1234"],
             vec!["--sandbox-denial-worker", "https://example.com", "1234"],
-            vec!["--sandbox-denial-worker", "C:/tmp/denied.bin", "0"],
-            vec!["--sandbox-denial-worker", "C:/tmp/denied.bin", "65536"],
-            vec!["--sandbox-denial-worker", "C:/tmp/denied.bin", "+80"],
-            vec!["--sandbox-denial-worker", "C:/tmp/denied.bin", " 80"],
-            vec![
-                "--sandbox-denial-worker",
-                "C:/tmp/denied.bin",
-                "80",
-                "extra",
-            ],
-            vec![
-                "--inspect",
-                "--sandbox-denial-worker",
-                "C:/tmp/denied.bin",
-                "80",
-            ],
+            vec!["--sandbox-denial-worker", absolute, "0"],
+            vec!["--sandbox-denial-worker", absolute, "65536"],
+            vec!["--sandbox-denial-worker", absolute, "+80"],
+            vec!["--sandbox-denial-worker", absolute, " 80"],
+            vec!["--sandbox-denial-worker", absolute, "80", "extra"],
+            vec!["--inspect", "--sandbox-denial-worker", absolute, "80"],
         ] {
             assert!(parse(&args).is_err(), "accepted {args:?}");
         }
@@ -387,6 +386,8 @@ mod tests {
             "a.html:stream",
             "\\\\host\\share\\a.html",
             "//host/a",
+            r"\/host\share",
+            r"/\host/share",
             "\\\\?\\C:\\a.html",
             "NUL",
             "CON.txt",
@@ -424,6 +425,23 @@ mod tests {
                 .unwrap_err()
                 .contains("regular file")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_rejects_file_and_ancestor_links() {
+        let input = Fixture::new(b"test");
+        let holder = Fixture::new(b"holder");
+        let link = holder.directory.join("link");
+        for (target, path) in [
+            (&input.path, link.clone()),
+            (&input.directory, link.join("input.html")),
+        ] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let result = load(Some(&path));
+            std::fs::remove_file(&link).unwrap();
+            assert!(result.unwrap_err().contains("symbolic links"));
+        }
     }
 
     #[test]

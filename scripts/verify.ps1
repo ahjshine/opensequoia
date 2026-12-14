@@ -20,6 +20,7 @@ Invoke-Checked "$EvidencePrefix-tests" 'cargo' @('test','--workspace','--locked'
 Invoke-Checked "$EvidencePrefix-release-build" 'cargo' @('build','--release','--locked','--target-dir',$buildTarget)
 Invoke-Checked "$EvidencePrefix-inspect" $appExecutable @('--inspect')
 Invoke-Checked "$EvidencePrefix-process-smoke" $appExecutable @('--process-smoke')
+Invoke-Checked "$EvidencePrefix-session-smoke" $appExecutable @('--session-smoke')
 if (-not $SkipWindow) {
     Invoke-Checked "$EvidencePrefix-window-smoke" $appExecutable @('--smoke-test')
     Invoke-Checked "$EvidencePrefix-app-smoke" $appExecutable @('--app-smoke')

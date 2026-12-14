@@ -34,6 +34,10 @@ pub const GUIDE: u16 = 7;
 pub const FOCUS_ADDRESS: u16 = 8;
 pub const NEXT_TAB: u16 = 9;
 pub const PREVIOUS_TAB: u16 = 10;
+const RESTORE: u16 = 11;
+const TOGGLE_RECENT: u16 = 12;
+const FIRST_NUMBER: u16 = 30;
+const LAST_NUMBER: u16 = FIRST_NUMBER + 8;
 const ADDRESS: u16 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,9 @@ pub enum Action {
     CloseTab,
     Guide,
     FocusAddress,
+    Restore,
+    ToggleRecent,
+    Number(u16),
     NextTab,
     PreviousTab,
     Select(TabId),
@@ -54,6 +61,7 @@ pub enum Action {
 pub struct Snapshot {
     pub tabs: Vec<(TabId, String)>,
     pub active: TabId,
+    pub can_restore: bool,
     pub can_back: bool,
     pub can_forward: bool,
     pub address: Option<String>,
@@ -96,6 +104,7 @@ pub struct Chrome {
     go: HWND,
     new_tab: HWND,
     close_tab: HWND,
+    restore: HWND,
     guide: HWND,
     address_label: HWND,
     address: HWND,
@@ -185,6 +194,7 @@ impl Chrome {
         let go = create("BUTTON", "Go", GO, BS_PUSHBUTTON as u32)?;
         let new_tab = create("BUTTON", "+ New tab", NEW_TAB, BS_PUSHBUTTON as u32)?;
         let close_tab = create("BUTTON", "Close tab", CLOSE_TAB, BS_PUSHBUTTON as u32)?;
+        let restore = create("BUTTON", "Reopen", RESTORE, BS_PUSHBUTTON as u32)?;
         let guide = create("BUTTON", "Guide", GUIDE, BS_PUSHBUTTON as u32)?;
         let mut tabs = Vec::with_capacity(TAB_COUNT);
         for index in 0..TAB_COUNT {
@@ -205,6 +215,7 @@ impl Chrome {
             go,
             new_tab,
             close_tab,
+            restore,
             guide,
             address_label,
             address,
@@ -228,7 +239,9 @@ impl Chrome {
             drop(old_font);
         }
         let logical = (i64::from(width.max(0)) * i64::from(CSS_DPI) / i64::from(dpi.max(1))) as i32;
-        let capacity = ((logical - 182).max(48) / 48).clamp(1, TAB_COUNT as i32) as usize;
+        let show_restore = logical >= 420;
+        let reserved = if show_restore { 266 } else { 182 };
+        let capacity = ((logical - reserved).max(48) / 48).clamp(1, TAB_COUNT as i32) as usize;
         let active = view
             .tabs
             .iter()
@@ -236,7 +249,7 @@ impl Chrome {
             .unwrap_or(0);
         let visible = capacity.min(view.tabs.len());
         let start = active.saturating_sub(visible.saturating_sub(1));
-        let tab_width = ((logical - 182).max(48) / visible.max(1) as i32).clamp(24, 190);
+        let tab_width = ((logical - reserved).max(48) / visible.max(1) as i32).clamp(24, 190);
         let mut mapping = vec![None; TAB_COUNT];
         for (index, (id, _)) in view.tabs.iter().enumerate().skip(start).take(visible) {
             mapping[index] = Some(*id);
@@ -262,6 +275,7 @@ impl Chrome {
             // SAFETY: These HWNDs are our fixed native controls on this thread.
             unsafe { ShowWindow(button, if shown { SW_SHOW } else { SW_HIDE }) };
         }
+        place(self.restore, (logical - 252).max(0), 6, 80, 29, dpi)?;
         place(self.new_tab, (logical - 168).max(58), 6, 84, 29, dpi)?;
         place(self.close_tab, (logical - 80).max(145), 6, 72, 29, dpi)?;
         let compact = logical < 700;
@@ -291,6 +305,8 @@ impl Chrome {
         place(self.guide, (logical - 64).max(0), 44, 56, 30, dpi)?;
         // SAFETY: Enable/show only owned native controls. Return is prior state.
         unsafe {
+            EnableWindow(self.restore, i32::from(view.can_restore));
+            ShowWindow(self.restore, if show_restore { SW_SHOW } else { SW_HIDE });
             EnableWindow(self.back, i32::from(view.can_back));
             EnableWindow(self.forward, i32::from(view.can_forward));
             ShowWindow(self.forward, if compact { SW_HIDE } else { SW_SHOW });
@@ -317,6 +333,7 @@ impl Chrome {
             (GO, self.go, Action::Go),
             (NEW_TAB, self.new_tab, Action::NewTab),
             (CLOSE_TAB, self.close_tab, Action::CloseTab),
+            (RESTORE, self.restore, Action::Restore),
             (GUIDE, self.guide, Action::Guide),
         ];
         for (expected, handle, action) in pairs {
@@ -338,6 +355,9 @@ impl Chrome {
 
     pub fn accelerator(id: u16) -> Option<Action> {
         match id {
+            RESTORE => Some(Action::Restore),
+            TOGGLE_RECENT => Some(Action::ToggleRecent),
+            FIRST_NUMBER..=LAST_NUMBER => Some(Action::Number(id - FIRST_NUMBER + 1)),
             BACK => Some(Action::Back),
             FORWARD => Some(Action::Forward),
             RELOAD => Some(Action::Reload),
@@ -391,6 +411,7 @@ impl Chrome {
             self.go,
             self.new_tab,
             self.close_tab,
+            self.restore,
             self.guide,
         ];
         if navigation.contains(&focused) || self.tabs.contains(&focused) {
@@ -412,6 +433,7 @@ impl Chrome {
             Action::NewTab => self.new_tab,
             Action::CloseTab => self.close_tab,
             Action::Guide => self.guide,
+            Action::Restore => self.restore,
             Action::Select(id) => {
                 let index = self
                     .mapping
@@ -467,6 +489,20 @@ pub fn accelerators() -> Result<HACCEL, String> {
         (FCONTROL, VK_L, FOCUS_ADDRESS),
         (FCONTROL, VK_T, NEW_TAB),
         (FCONTROL, VK_W, CLOSE_TAB),
+        (FCONTROL, VK_F4, CLOSE_TAB),
+        (FCONTROL | FSHIFT, VK_T, RESTORE),
+        (FCONTROL | FALT, VK_M, TOGGLE_RECENT),
+        (FCONTROL, VK_1, FIRST_NUMBER),
+        (FCONTROL, VK_2, FIRST_NUMBER + 1),
+        (FCONTROL, VK_3, FIRST_NUMBER + 2),
+        (FCONTROL, VK_4, FIRST_NUMBER + 3),
+        (FCONTROL, VK_5, FIRST_NUMBER + 4),
+        (FCONTROL, VK_6, FIRST_NUMBER + 5),
+        (FCONTROL, VK_7, FIRST_NUMBER + 6),
+        (FCONTROL, VK_8, FIRST_NUMBER + 7),
+        (FCONTROL, VK_9, LAST_NUMBER),
+        (FCONTROL, VK_R, RELOAD),
+        (FALT, VK_D, FOCUS_ADDRESS),
         (FCONTROL, VK_TAB, NEXT_TAB),
         (FCONTROL | FSHIFT, VK_TAB, PREVIOUS_TAB),
         (FALT, VK_LEFT, BACK),

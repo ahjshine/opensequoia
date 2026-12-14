@@ -41,7 +41,7 @@ SUITE_RELATIVE = "evidence/components/html5ever/rcdom/wpt-tree-construction-test
 MANIFEST = ROOT / "evidence" / "verification" / "tree3-suite-hashes.json"
 REPORT = ROOT / "evidence" / "verification" / "tree3-report.jsonl"
 TARGET = ROOT / "target" / "tree3"
-ADAPTER = TARGET / "debug" / "examples" / "tree_construction.exe"
+ADAPTER = TARGET / "debug" / "examples" / ("tree_construction.exe" if os.name == "nt" else "tree_construction")
 
 WPT_REVISION = "31d1feb70e2d02f25ae26254caba19c8de0b56e0"
 HTML5EVER_SOURCE_REVISION = "492f52a02fd07c2321e59ccff90038e26b9c90bc"
